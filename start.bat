@@ -1,8 +1,9 @@
 @echo off
-rem Start the whole TPRM Copilot: Neo4j + Postgres (Docker), ingestion, FastAPI backend and Next.js frontend.
+rem Start the TPRM Copilot: preflight checks, ingestion, FastAPI backend and Next.js frontend.
+rem Neo4j and Postgres are not started here: point NEO4J_* / *_DATABASE_URL in .env at the servers you were given.
 rem Usage: start.bat [--skip-ingest]
-rem The backend and frontend open in their own windows; close them to stop. `docker compose stop` stops the databases.
-setlocal EnableDelayedExpansion
+rem The backend and frontend open in their own windows; close them to stop.
+setlocal
 cd /d "%~dp0"
 set "ROOT=%cd%"
 set "SKIP_INGEST=0"
@@ -10,19 +11,16 @@ if /i "%~1"=="--skip-ingest" set "SKIP_INGEST=1"
 
 if not exist ".env" (
   copy ".env.example" ".env" >nul
-  echo Created .env from .env.example. Fill in the AZURE_OPENAI_* values, then run this script again.
+  echo Created .env from .env.example. Fill in the Azure OpenAI, Neo4j and Postgres values, then run this again.
   exit /b 1
 )
 
-for %%T in (docker node npm) do (
-  where %%T >nul 2>nul || (echo Missing required tool: %%T & exit /b 1)
+for %%T in (node npm) do (
+  where %%T >nul 2>nul || (echo Missing required tool: %%T ^(Node.js 22 or newer^) & exit /b 1)
 )
 set "PYTHON=py -3.15"
 %PYTHON% --version >nul 2>nul || set "PYTHON=python"
-
-echo ==^> Starting Neo4j and Postgres
-docker compose up -d neo4j postgres || exit /b 1
-for %%S in (neo4j postgres) do call :wait_healthy %%S
+%PYTHON% --version >nul 2>nul || (echo Missing required tool: Python 3.15 & exit /b 1)
 
 echo ==^> Backend dependencies
 cd /d "%ROOT%\backend"
@@ -32,6 +30,12 @@ where uv >nul 2>nul && (
 ) || (
   ".venv\Scripts\python.exe" -m ensurepip -q >nul 2>nul
   ".venv\Scripts\python.exe" -m pip install -q -e ".[dev]" || exit /b 1
+)
+
+echo ==^> Checking Neo4j, Postgres and Azure OpenAI settings
+".venv\Scripts\python.exe" -m app.preflight || (
+  echo Fix the items above in .env ^(or ask your platform team^), then retry.
+  exit /b 1
 )
 
 if "%SKIP_INGEST%"=="0" (
@@ -51,15 +55,3 @@ start "TPRM Copilot - frontend" /d "%ROOT%\web" cmd /k "npm run dev"
 
 echo ==^> TPRM Copilot is starting: open http://localhost:3000
 exit /b 0
-
-:wait_healthy
-set "CID="
-for /f "delims=" %%I in ('docker compose ps -q %1') do set "CID=%%I"
-<nul set /p "=    waiting for %1"
-:wait_loop
-set "STATUS="
-for /f "delims=" %%H in ('docker inspect -f "{{.State.Health.Status}}" !CID!') do set "STATUS=%%H"
-if /i "!STATUS!"=="healthy" (echo  ready & exit /b 0)
-<nul set /p "=."
-timeout /t 2 /nobreak >nul
-goto wait_loop

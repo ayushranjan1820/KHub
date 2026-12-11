@@ -64,14 +64,14 @@ Every curated fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_
 ## Repository layout
 
 ```
-├── start.sh  start.bat      one-command start: databases, ingestion, API, web
+├── start.sh  start.bat      one-command start: preflight, ingestion, API, web
 ├── docker-compose.yml        neo4j, postgres (seeded from data/sql), api, web
 ├── .env.example              all settings; copy to .env
 ├── data/                     synthetic sources with planted facts (demo data + eval ground truth)
 │   ├── sql/  csv/  documents/  events/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py  config.py  db.py  security.py  schema.cypher
+│   │   ├── main.py  config.py  db.py  security.py  schema.cypher  preflight.py
 │   │   ├── llm.py            Azure OpenAI clients for LangChain, neo4j-graphrag and Graphiti
 │   │   ├── memory.py         Graphiti: episodes, temporal fact search, access-level groups
 │   │   ├── ingestion/        structured, documents (graphrag KG builder), context, resolution (ER)
@@ -84,9 +84,19 @@ Every curated fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_
 
 ## Quick start
 
-Requirements: Docker, Python 3.15, Node 22.
+**On your machine:** Python 3.15 and Node.js 22. Docker is **not** needed locally.
 
-**One command** starts everything: Neo4j and Postgres, the ingestion, the API and the web app.
+**Provided by your platform team** (any hosting, e.g. their Docker host, a VM or a managed service):
+
+| Service | Requirement | Setup |
+|---|---|---|
+| Neo4j | 5.23 or newer (5.26 LTS recommended), with the **APOC core** plugin | nothing else; the app creates its own schema |
+| PostgreSQL | 16 | run `data/sql/01_erp.sql` and `data/sql/02_spend.sql` once as a superuser (they create the `erp` and `spend` databases and the read-only `tprm_ro` user) |
+
+`docker-compose.yml` sets up both services exactly like this (`docker compose up -d neo4j postgres`), so it can be
+handed to whoever runs the containers.
+
+Then put their addresses and your Azure OpenAI values into `.env`, and start everything with **one command**:
 
 ```bash
 ./start.sh                 # macOS / Linux   (Ctrl+C stops the API and web app)
@@ -94,18 +104,23 @@ start.bat                  # Windows         (API and web app open in their own 
 # add --skip-ingest to skip the (idempotent) ingestion step
 ```
 
-On the first run the script creates `.env` from `.env.example` and stops so you can fill in the Azure OpenAI
-values. `docker compose stop` stops the databases.
+The script runs these steps:
+1. On the first run, it creates `.env` from `.env.example` and stops so you can fill it in.
+2. It installs the backend and frontend dependencies.
+3. It runs `python -m app.preflight`. This checks Neo4j (version and APOC), both Postgres databases and the Azure
+   OpenAI settings, and prints what to fix for each one that fails.
+4. It runs the ingestion.
+5. It starts the API on http://localhost:8000 and the web app on http://localhost:3000.
 
 Or step by step:
 
 ```bash
-cp .env.example .env              # then fill in the AZURE_OPENAI_* values (see below)
-docker compose up -d neo4j postgres
+cp .env.example .env              # then fill in Azure OpenAI, Neo4j and Postgres values (see below)
 
 cd backend
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
+python -m app.preflight            # checks that everything is reachable
 python -m app.ingestion            # loads all sources; safe to re-run
 uvicorn app.main:app --reload      # http://localhost:8000/docs
 
@@ -113,7 +128,8 @@ cd ../web
 npm install && npm run dev         # http://localhost:3000
 ```
 
-Or run everything with `docker compose up --build`, then run `docker compose exec api python -m app.ingestion`.
+Where Docker is available, the whole stack also runs with `docker compose up --build`. Then run
+`docker compose exec api python -m app.ingestion`.
 
 ### Azure OpenAI configuration (required)
 
@@ -133,8 +149,8 @@ Ingestion records which models built the derived graph. If you change a deployme
 rebuilds the document KG and re-sends the episodes to Graphiti. If you change `EMBEDDING_DIM`, drop the
 `chunk_embedding` and `decision_embedding` indexes first, or start from an empty database.
 
-Neo4j needs the APOC core plugin, which neo4j-graphrag's KG writer uses. It ships with the Neo4j image and
-`docker-compose.yml` enables it (`NEO4J_PLUGINS=["apoc"]`).
+Neo4j needs the APOC core plugin, which neo4j-graphrag's KG writer uses. It ships with Neo4j: in Docker set
+`NEO4J_PLUGINS=["apoc"]` (as `docker-compose.yml` does); on a server, copy `labs/apoc-*-core.jar` into `plugins/`.
 
 ## Demo script
 

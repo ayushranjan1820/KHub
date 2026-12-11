@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Start the whole TPRM Copilot: Neo4j + Postgres (Docker), ingestion, FastAPI backend and Next.js frontend.
-# Usage: ./start.sh [--skip-ingest]      Stop with Ctrl+C (databases keep running; `docker compose stop` stops them).
+# Start the TPRM Copilot: preflight checks, ingestion, FastAPI backend and Next.js frontend.
+# Neo4j and Postgres are not started here: point NEO4J_* / *_DATABASE_URL in .env at the servers you were given.
+# Usage: ./start.sh [--skip-ingest]      Ctrl+C stops the backend and frontend.
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
@@ -9,24 +10,15 @@ SKIP_INGEST=false
 
 if [[ ! -f .env ]]; then
   cp .env.example .env
-  echo "Created .env from .env.example. Fill in the AZURE_OPENAI_* values, then run this script again."
+  echo "Created .env from .env.example. Fill in the Azure OpenAI, Neo4j and Postgres values, then run this again."
   exit 1
 fi
 
-for tool in docker node npm; do
-  command -v "$tool" >/dev/null || { echo "Missing required tool: $tool"; exit 1; }
+for tool in node npm; do
+  command -v "$tool" >/dev/null || { echo "Missing required tool: $tool (Node.js 22 or newer)"; exit 1; }
 done
-PYTHON="${PYTHON:-$(command -v python3.15 || command -v python3)}"
-
-echo "==> Starting Neo4j and Postgres"
-docker compose up -d neo4j postgres
-for service in neo4j postgres; do
-  printf "    waiting for %s" "$service"
-  until [[ "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q "$service")")" == "healthy" ]]; do
-    printf "."; sleep 2
-  done
-  echo " ready"
-done
+PYTHON="${PYTHON:-$(command -v python3.15 || command -v python3 || true)}"
+[[ -n "$PYTHON" ]] || { echo "Missing required tool: Python 3.15"; exit 1; }
 
 echo "==> Backend dependencies"
 cd "$ROOT/backend"
@@ -37,6 +29,9 @@ else
   .venv/bin/python -m pip --version >/dev/null 2>&1 || .venv/bin/python -m ensurepip -q
   .venv/bin/python -m pip install -q -e ".[dev]"
 fi
+
+echo "==> Checking Neo4j, Postgres and Azure OpenAI settings"
+.venv/bin/python -m app.preflight || { echo "Fix the items above in .env (or ask your platform team), then retry."; exit 1; }
 
 if [[ "$SKIP_INGEST" == false ]]; then
   echo "==> Ingesting sources (idempotent; unchanged data is skipped)"
