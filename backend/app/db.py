@@ -15,19 +15,19 @@ def get_driver() -> Driver:
     return GraphDatabase.driver(s.neo4j_uri, auth=(s.neo4j_user, s.neo4j_password), notifications_min_severity="OFF")
 
 
-def _native(value: Any) -> Any:
+def to_native(value: Any) -> Any:
     """Convert Neo4j temporal values (recursively) to Python date/datetime."""
     if isinstance(value, dict):
-        return {k: _native(v) for k, v in value.items()}
+        return {k: to_native(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_native(v) for v in value]
+        return [to_native(v) for v in value]
     if hasattr(value, "to_native"):
         return value.to_native()
     return value
 
 
 def _rows(tx, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-    return [_native(record.data()) for record in tx.run(query, **params)]
+    return [to_native(record.data()) for record in tx.run(query, **params)]
 
 
 def graph_read(query: str, **params: Any) -> list[dict[str, Any]]:

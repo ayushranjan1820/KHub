@@ -30,7 +30,8 @@ Intent = Literal[
     "risk_changes",
     "expiring_contracts_tickets",
     "renewal_memo",
-    "open_question",
+    "registry_question",
+    "data_question",
     "document_search",
 ]
 ClauseType = Literal["TERMINATION", "LIABILITY_CAP", "SUBPROCESSING", "DATA_PROTECTION", "AUDIT"]
@@ -117,8 +118,10 @@ def retrieve(state: AgentState) -> AgentState:
                 results.append(tools.top_spend_subprocessing(ctx, r.top_n or 20, r.fiscal_year))
             elif intent == "expiring_contracts_tickets":
                 results.append(tools.expiring_contract_tickets(ctx, r.days or 90))
-            elif intent == "open_question":
-                results.append(_text_to_query(question))
+            elif intent == "registry_question":
+                results.append(ToolResult(tools.run_cypher(question)))
+            elif intent == "data_question":
+                results.append(_text_to_sql(question))
             elif intent == "document_search":
                 results.append(tools.document_search(ctx, question, sids))
             else:
@@ -143,22 +146,16 @@ def retrieve(state: AgentState) -> AgentState:
     return {"evidence": evidence, "withheld": sum(res.withheld for res in results), "errors": errors, "attempts": 0}
 
 
-def _text_to_query(question: str) -> ToolResult:
+def _text_to_sql(question: str) -> ToolResult:
     model = get_chat_model().with_structured_output(tools.GeneratedQuery)
     generated = model.invoke(
         [
             SystemMessage(
-                prompts.TEXT_TO_QUERY.format(
-                    graph_schema=tools.GRAPH_SCHEMA_FOR_LLM,
-                    sql_schema=tools.SQL_SCHEMA_FOR_LLM,
-                    today=get_settings().today(),
-                )
+                prompts.TEXT_TO_SQL.format(sql_schema=tools.SQL_SCHEMA_FOR_LLM, today=get_settings().today())
             ),
             HumanMessage(question),
         ]
     )
-    if generated.database == "graph":
-        return ToolResult(tools.run_cypher(generated.query))
     return ToolResult(tools.run_sql(generated.database, generated.query))
 
 

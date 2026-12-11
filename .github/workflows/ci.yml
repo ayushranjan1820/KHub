@@ -12,6 +12,7 @@ jobs:
         image: neo4j:5.26-community
         env:
           NEO4J_AUTH: neo4j/tprm-dev-password
+          NEO4J_PLUGINS: '["apoc"]'
         ports: ["7687:7687"]
         options: >-
           --health-cmd "wget -qO- http://localhost:7474 || exit 1" --health-interval 5s --health-retries 30
@@ -25,7 +26,7 @@ jobs:
     env:
       DEMO_TODAY: "2026-12-11"
       PGPASSWORD: postgres
-      HAS_LLM: ${{ secrets.LLM_MODEL != '' }}
+      HAS_AZURE: ${{ secrets.AZURE_OPENAI_API_KEY != '' }}
     defaults:
       run:
         working-directory: backend
@@ -42,18 +43,17 @@ jobs:
         run: ruff check . && ruff format --check .
       - name: Unit tests
         run: pytest tests/test_unit.py -q
-      - name: Integration tests (fake LLM, live Neo4j + Postgres)
+      - name: Integration tests (offline model fakes; live Neo4j + Postgres; graphrag + Graphiti pipelines)
         run: pytest -m integration -q
-      # The golden-set evaluation needs a real LLM. Enable it by adding LLM_MODEL and the provider key as secrets.
+      # The golden-set evaluation needs Azure OpenAI. Enable it by adding the AZURE_OPENAI_* values as secrets.
       - name: Evaluation gate
-        if: env.HAS_LLM == 'true'
+        if: env.HAS_AZURE == 'true'
         env:
-          LLM_MODEL: ${{ secrets.LLM_MODEL }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: |
-          uv pip install -e ".[anthropic,openai]"
-          python -m app.ingestion && python -m eval.run_eval
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_CHAT_DEPLOYMENT: ${{ secrets.AZURE_OPENAI_CHAT_DEPLOYMENT }}
+          AZURE_OPENAI_EMBEDDING_DEPLOYMENT: ${{ secrets.AZURE_OPENAI_EMBEDDING_DEPLOYMENT }}
+        run: python -m app.ingestion && python -m eval.run_eval
 
   web:
     runs-on: ubuntu-latest

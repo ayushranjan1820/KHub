@@ -1,8 +1,13 @@
-"""Run the full ingestion: `python -m app.ingestion`. Every step MERGEs, so re-running is safe."""
+"""Run the full ingestion: `python -m app.ingestion`. Every step is idempotent, so re-running is safe.
+
+Structured sources are loaded deterministically; documents go through neo4j-graphrag's KG builder and
+episodes through Graphiti, both on Azure OpenAI.
+"""
 
 import logging
 from importlib.resources import files
 
+from app import llm, memory
 from app.config import get_settings
 from app.db import close, graph_read, graph_write
 from app.ingestion import context, documents, resolution, structured
@@ -16,9 +21,11 @@ def apply_schema() -> None:
         body = "\n".join(line for line in statement.splitlines() if not line.strip().startswith("//"))
         if body.strip():
             graph_write(body)
+    memory.build_indices()  # Graphiti's own constraints, range, full-text and vector indexes
 
 
 def run_all() -> dict[str, object]:
+    llm.check_configured("graphrag_llm", "embedder", "graphiti")
     apply_schema()
     report: dict[str, object] = {
         "erp": structured.load_erp(),
@@ -32,7 +39,10 @@ def run_all() -> dict[str, object]:
         "episodes": context.load_episodes(),
         "decisions": context.load_decisions(),
     }
-    report["graph"] = graph_read("MATCH (n) WITH labels(n)[0] AS label, count(*) AS n RETURN label, n ORDER BY label")
+    report["graph"] = graph_read(
+        "MATCH (n) WITH [l IN labels(n) WHERE NOT l STARTS WITH '__'][0] AS label, count(*) AS n "
+        "RETURN label, n ORDER BY label"
+    )
     return report
 
 
@@ -42,4 +52,5 @@ if __name__ == "__main__":
         for step, result in run_all().items():
             print(f"{step:>20}: {result}")
     finally:
+        memory.reset()
         close()

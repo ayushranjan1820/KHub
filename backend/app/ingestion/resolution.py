@@ -199,3 +199,38 @@ def find_mentions(text: str, aliases: dict[str, str]) -> set[str]:
     """Supplier ids whose name or alias appears in the text as whole words."""
     haystack = f" {_plain(text)} "
     return {sid for alias, sid in aliases.items() if len(alias) > 3 and f" {_plain(alias)} " in haystack}
+
+
+def resolve_extracted_entities(label: str) -> int:
+    """Link LLM-extracted entities (graphrag `Party`, Graphiti `Entity`) to the curated KG.
+
+    An extracted node resolves to a Supplier when its name contains a known name or alias, or when its normalised
+    name is close enough to one. Unresolved nodes stay as they are; they are never merged into curated nodes.
+    """
+    aliases = supplier_aliases()
+    names = graph_read("MATCH (s:Supplier) RETURN s.supplier_id AS supplier_id, s.name AS name")
+    rows = []
+    for node in graph_read(
+        f"MATCH (n:{label}) WHERE n.name IS NOT NULL AND NOT (n)-[:RESOLVES_TO]->() "
+        "RETURN elementId(n) AS node_id, n.name AS name"
+    ):
+        found = find_mentions(node["name"], aliases)
+        if len(found) == 1:
+            rows.append({"node_id": node["node_id"], "supplier_id": found.pop(), "score": 0.95, "method": "ALIAS"})
+            continue
+        best = max(names, key=lambda s: name_similarity(node["name"], s["name"]), default=None)
+        if best and (score := name_similarity(node["name"], best["name"])) >= get_settings().er_auto_link_threshold:
+            rows.append(
+                {"node_id": node["node_id"], "supplier_id": best["supplier_id"], "score": score, "method": "FUZZY"}
+            )
+    graph_write(
+        """
+        UNWIND $rows AS row
+        MATCH (n) WHERE elementId(n) = row.node_id
+        MATCH (s:Supplier {supplier_id: row.supplier_id})
+        MERGE (n)-[r:RESOLVES_TO]->(s)
+        SET r.confidence = row.score, r.method = row.method, r.recorded_at = datetime()
+        """,
+        rows=rows,
+    )
+    return len(rows)

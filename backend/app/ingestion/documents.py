@@ -1,19 +1,31 @@
-"""Unstructured documents -> Document/Chunk nodes. A contract clause or policy clause is one chunk.
+"""Unstructured documents -> lexical graph + extracted entities, built with neo4j-graphrag's SimpleKGPipeline.
 
-Sources are Markdown with a small `key: value` front-matter block and `<!-- page: N -->` markers, so
-citations can point to doc + page + character span. (For PDF/DOCX, convert to this Markdown first,
-e.g. with Docling, and keep the page markers.)
+Pipeline per document: ClauseTextSplitter (one chunk per contract/policy clause, keeping page and character
+span) -> chunk embeddings -> LLM entity/relation extraction against a guided schema -> KG writer -> entity
+resolution. Afterwards, deterministic post-processing adds the TPRM semantics: access levels, :Clause and
+:PolicyClause labels with clause types, contract links, GOVERNED_BY to policy, and links from extracted
+parties to curated Suppliers.
+
+Sources are Markdown with a small `key: value` front-matter block and `<!-- page: N -->` markers. (For PDF or
+DOCX, convert to this Markdown first, e.g. with Docling, and keep the page markers.)
 """
 
+import asyncio
 import hashlib
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from neo4j_graphrag.components.text_splitters.base import TextSplitter
+from neo4j_graphrag.components.types import LexicalGraphConfig, TextChunk
+from neo4j_graphrag.experimental.pipeline.kg_builder import SimpleKGPipeline
+
 from app.config import get_settings
-from app.db import graph_write
-from app.ingestion.resolution import find_mentions, supplier_aliases
-from app.llm import get_embedder
+from app.db import get_driver, graph_read, graph_write
+from app.ingestion.resolution import find_mentions, resolve_extracted_entities, supplier_aliases
+from app.llm import extraction_fingerprint, get_embedder, get_graphrag_llm
+from app.security import AccessLevel
 
 _PAGE = re.compile(r"<!--\s*page:\s*(\d+)\s*-->")
 _CLAUSE_HEADING = re.compile(r"^##\s+((?:TPRM-)?\d+(?:\.\d+)*)\s+(.+)$", re.MULTILINE)
@@ -34,6 +46,54 @@ _CLAUSE_TYPES = [
     ("renewal", "RENEWAL"),
 ]
 _PROHIBITIVE = re.compile(r"\b(shall not|may not|must not|prohibited)\b", re.IGNORECASE)
+
+LEXICAL_GRAPH = LexicalGraphConfig(
+    document_node_label="Document",
+    chunk_node_label="Chunk",
+    chunk_to_document_relationship_type="FROM_DOCUMENT",
+    next_chunk_relationship_type="NEXT_CHUNK",
+    node_to_chunk_relationship_type="FROM_CHUNK",
+    chunk_text_property="text",
+    chunk_embedding_property="embedding",
+)
+
+# Guided extraction schema. Labels are distinct from the curated KG (Supplier, Company, Person...), so
+# LLM output never overwrites curated records; it is linked to them by resolution (RESOLVES_TO).
+EXTRACTION_LABELS = ["Party", "Signatory", "Regulation"]
+EXTRACTION_SCHEMA = {
+    "node_types": [
+        {
+            "label": "Party",
+            "description": "An organisation named in the document: a contracting party, sub-processor, affiliate.",
+            "properties": [{"name": "name", "type": "STRING"}, {"name": "role", "type": "STRING"}],
+        },
+        {
+            "label": "Signatory",
+            "description": "A person who signs or is named as an officer or contact in the document.",
+            "properties": [{"name": "name", "type": "STRING"}, {"name": "title", "type": "STRING"}],
+        },
+        {
+            "label": "Regulation",
+            "description": "A law, regulation, sanctions list or standard the document refers to.",
+            "properties": [{"name": "name", "type": "STRING"}],
+        },
+    ],
+    "relationship_types": [
+        {"label": "REPRESENTED_BY", "description": "The party signs or acts through this person."},
+        {"label": "SUBCONTRACTS_TO", "description": "The party may delegate or sub-process work to the other."},
+        {"label": "AFFILIATED_WITH", "description": "Parent, subsidiary or group relationship between parties."},
+        {"label": "BOUND_BY", "description": "The party must comply with the law, list or standard."},
+    ],
+    "patterns": [
+        ("Party", "REPRESENTED_BY", "Signatory"),
+        ("Party", "SUBCONTRACTS_TO", "Party"),
+        ("Party", "AFFILIATED_WITH", "Party"),
+        ("Party", "BOUND_BY", "Regulation"),
+    ],
+    "additional_node_types": False,
+    "additional_relationship_types": False,
+    "additional_patterns": False,
+}
 
 
 @dataclass
@@ -102,72 +162,151 @@ def chunk_document(doc_id: str, body: str) -> list[Chunk]:
     return chunks
 
 
+class ClauseTextSplitter(TextSplitter):
+    """graphrag TextSplitter: legal clauses are the natural retrieval and citation unit, so split on them."""
+
+    def __init__(self, doc_id: str):
+        self.doc_id = doc_id
+
+    def iter_chunks(self, text: str) -> Iterator[TextChunk]:
+        for index, c in enumerate(chunk_document(self.doc_id, text)):
+            metadata = {k: v for k, v in c.__dict__.items() if k != "text" and v is not None}
+            yield TextChunk(text=c.text, index=index, uid=c.chunk_id, metadata=metadata)
+
+
+def _pipeline(doc_id: str) -> SimpleKGPipeline:
+    return SimpleKGPipeline(
+        llm=get_graphrag_llm(),
+        driver=get_driver(),
+        embedder=get_embedder(),
+        schema=EXTRACTION_SCHEMA,
+        from_file=False,
+        text_splitter=ClauseTextSplitter(doc_id),
+        lexical_graph_config=LEXICAL_GRAPH,
+        perform_entity_resolution=True,
+        on_error="IGNORE",  # a failed extraction leaves the lexical graph (chunks + embeddings) in place
+    )
+
+
 def load_documents() -> dict[str, int]:
-    embedder = get_embedder()
-    aliases = supplier_aliases()
-    totals = {"documents": 0, "chunks": 0}
+    sources = []
     for path in sorted((get_settings().data_dir / "documents").glob("*.md")):
         raw = path.read_text(encoding="utf-8")
         meta, body = parse_front_matter(raw)
-        chunks = chunk_document(meta["doc_id"], body)
-        vectors = embedder.embed_documents([c.text for c in chunks])
-        # Every chunk is about the supplier the document is about, even if the chunk never names it.
-        subject = find_mentions(meta["title"], aliases)
-        rows = [
-            {
-                **c.__dict__,
-                "embedding": vec,
-                "clause_type": classify_clause(c.title) if c.title else None,
-                "stance": clause_stance(c.text),
-                "mentions": sorted(find_mentions(c.text, aliases) | subject),
-            }
-            for c, vec in zip(chunks, vectors, strict=True)
-        ]
-        _write_document(meta, path, raw, rows)
-        totals["documents"] += 1
-        totals["chunks"] += len(rows)
+        sources.append((path, raw, meta, body))
+    fingerprint = extraction_fingerprint()
+    changed = [s for s in sources if _needs_ingest(s[2]["doc_id"], _sha256(s[1]), fingerprint)]
+    asyncio.run(_build(changed, fingerprint))
+
+    aliases = supplier_aliases()
+    for path, raw, meta, body in sources:
+        _annotate(meta, path, raw, body, aliases)
+    resolved = resolve_extracted_entities("Party")
+    _derive_mentions_from_parties()
     _link_governing_policies()
-    return totals
+    counts = graph_read(
+        "MATCH (d:Document) OPTIONAL MATCH (c:Chunk)-[:FROM_DOCUMENT]->(d) "
+        "RETURN count(DISTINCT d) AS documents, count(c) AS chunks, "
+        "COUNT { MATCH (p:Party|Signatory|Regulation) } AS extracted_entities"
+    )[0]
+    return {**counts, "rebuilt": len(changed), "parties_resolved": resolved}
 
 
-def _write_document(meta: dict, path: Path, raw: str, rows: list[dict]) -> None:
-    label = {"CONTRACT": "Clause", "POLICY": "PolicyClause"}.get(meta["kind"])
+def _sha256(raw: str) -> str:
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _needs_ingest(doc_id: str, sha256: str, fingerprint: str) -> bool:
+    """Unchanged documents built by the same models are skipped; anything else is rebuilt from scratch."""
+    rows = graph_read(
+        "MATCH (d:Document {doc_id: $doc_id}) RETURN d.sha256 = $sha256 AND d.fingerprint = $fingerprint AS same",
+        doc_id=doc_id,
+        sha256=sha256,
+        fingerprint=fingerprint,
+    )
+    if rows and rows[0]["same"]:
+        return False
     graph_write(
         """
-        MERGE (d:Document {doc_id: $meta.doc_id})
-        SET d.title = $meta.title, d.kind = $meta.kind, d.access_level = $meta.access_level,
-            d.uri = $uri, d.sha256 = $sha256, d.ingested_at = datetime()
+        MATCH (d:Document {doc_id: $doc_id})
+        OPTIONAL MATCH (c:Chunk)-[:FROM_DOCUMENT]->(d)
+        OPTIONAL MATCH (e)-[:FROM_CHUNK]->(c)
+        WITH d, collect(DISTINCT c) AS chunks, collect(DISTINCT e) AS entities
+        FOREACH (e IN entities | DETACH DELETE e)
+        FOREACH (c IN chunks | DETACH DELETE c)
+        DETACH DELETE d
+        """,
+        doc_id=doc_id,
+    )
+    return True
+
+
+async def _build(sources: list[tuple[Path, str, dict, str]], fingerprint: str) -> None:
+    for path, raw, meta, body in sources:
+        metadata = {**meta, "sha256": _sha256(raw), "uri": f"data/documents/{path.name}", "fingerprint": fingerprint}
+        await _pipeline(meta["doc_id"]).run_async(file_path=metadata["uri"], text=body, document_metadata=metadata)
+
+
+def _annotate(meta: dict, path: Path, raw: str, body: str, aliases: dict[str, str]) -> None:
+    """Add the deterministic TPRM layer on top of what the pipeline wrote."""
+    label = {"CONTRACT": "Clause", "POLICY": "PolicyClause"}.get(meta["kind"])
+    subject = find_mentions(meta["title"], aliases)  # every chunk is about the supplier the document is about
+    rows = [
+        {
+            "chunk_id": c.chunk_id,
+            "clause_type": classify_clause(c.title) if c.title else None,
+            "stance": clause_stance(c.text),
+            "mentions": sorted(find_mentions(c.text, aliases) | subject),
+        }
+        for c in chunk_document(meta["doc_id"], body)
+    ]
+    graph_write(
+        """
+        MATCH (d:Document {doc_id: $meta.doc_id})
+        SET d.ingested_at = coalesce(d.ingested_at, datetime())
         WITH d
         OPTIONAL MATCH (k:Contract {contract_id: $meta.contract_id})
         FOREACH (_ IN CASE WHEN k IS NULL THEN [] ELSE [1] END | MERGE (k)-[:DOCUMENTED_IN]->(d))
         WITH d, k
         UNWIND $rows AS row
-        MERGE (ch:Chunk {chunk_id: row.chunk_id})
-        SET ch.doc_id = $meta.doc_id, ch.text = row.text, ch.page = row.page, ch.char_start = row.char_start,
-            ch.char_end = row.char_end, ch.embedding = row.embedding, ch.access_level = $meta.access_level,
-            ch.clause_no = row.clause_no, ch.title = row.title, ch.clause_type = row.clause_type
-        MERGE (d)-[:HAS_CHUNK]->(ch)
+        MATCH (ch:Chunk {chunk_id: row.chunk_id})-[:FROM_DOCUMENT]->(d)
+        SET ch.doc_id = d.doc_id, ch.access_level = d.access_level, ch.clause_type = row.clause_type
         WITH ch, row, k
         CALL (ch, row, k) {
-            WITH ch, row, k WHERE $label = 'Clause' AND row.clause_no IS NOT NULL
+            WITH ch, row, k WHERE $label = 'Clause' AND ch.clause_no IS NOT NULL
             SET ch:Clause, ch.stance = row.stance
             MERGE (k)-[:HAS_CLAUSE]->(ch)
         }
-        CALL (ch, row) {
-            WITH ch, row WHERE $label = 'PolicyClause' AND row.clause_no IS NOT NULL
+        CALL (ch) {
+            WITH ch WHERE $label = 'PolicyClause' AND ch.clause_no IS NOT NULL
             SET ch:PolicyClause, ch.policy_id = $meta.policy_id, ch.effective_from = date($meta.effective_from)
+        }
+        CALL (ch) {  // extracted entities inherit the most restrictive level of the text they came from
+            MATCH (e)-[:FROM_CHUNK]->(ch)
+            WITH e, ch WHERE e.access_level IS NULL
+                OR apoc.coll.indexOf($order, e.access_level) < apoc.coll.indexOf($order, ch.access_level)
+            SET e.access_level = ch.access_level
         }
         WITH ch, row
         UNWIND row.mentions AS supplier_id
         MATCH (s:Supplier {supplier_id: supplier_id})
         MERGE (ch)-[m:MENTIONS]->(s)
-        SET m.extraction_method = 'ALIAS_MATCH', m.confidence = 0.9
+        SET m.extraction_method = coalesce(m.extraction_method, 'ALIAS_MATCH'), m.confidence = 0.9
         """,
         meta=meta,
-        uri=f"data/documents/{path.name}",
-        sha256=hashlib.sha256(raw.encode()).hexdigest(),
         rows=rows,
         label=label,
+        order=[level.value for level in AccessLevel],
+    )
+
+
+def _derive_mentions_from_parties() -> None:
+    graph_write(
+        """
+        MATCH (ch:Chunk)<-[:FROM_CHUNK]-(:Party)-[r:RESOLVES_TO]->(s:Supplier)
+        MERGE (ch)-[m:MENTIONS]->(s)
+        ON CREATE SET m.extraction_method = 'LLM_EXTRACTION', m.confidence = r.confidence
+        """
     )
 
 

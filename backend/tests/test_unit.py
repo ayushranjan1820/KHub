@@ -6,8 +6,15 @@ import jwt
 import pytest
 
 from app.agent.graph import split_sentences, unsupported_sentences
+from app.agent.retrievers import GuardedLLM
 from app.agent.tools import default_fiscal_year, validate_cypher, validate_sql
-from app.ingestion.documents import chunk_document, classify_clause, clause_stance, parse_front_matter
+from app.ingestion.documents import (
+    ClauseTextSplitter,
+    chunk_document,
+    classify_clause,
+    clause_stance,
+    parse_front_matter,
+)
 from app.ingestion.resolution import (
     best_company_match,
     find_mentions,
@@ -16,9 +23,9 @@ from app.ingestion.resolution import (
     normalise_name,
     sanctions_matches,
 )
-from app.llm import HashingEmbedder
 from app.security import DEMO_USERS, issue_token, verify_token
 from eval.run_eval import score_case
+from tests.fakes import FakeGraphragLLM, HashingEmbedder
 
 COMPANIES = [
     {"lei": "L-SUN", "name": "SUNRISE CHEM PRIVATE LIMITED", "jurisdiction": "IN"},
@@ -211,3 +218,21 @@ def test_eval_scoring_on_recorded_answer():
     result = score_case(case, recorded)
     assert result["retrieval"] == 1.0 and result["answer"] == 1.0
     assert result["citation_pass"] == 1.0 and result["leaks"] == []
+
+
+def test_text2cypher_guard_blocks_document_text_and_writes():
+    for unsafe in ("MATCH (c:Chunk) RETURN c.text", "MATCH (s:Supplier) DETACH DELETE s"):
+        with pytest.raises(ValueError):
+            GuardedLLM(FakeGraphragLLM(cypher=unsafe), validate_cypher).invoke("Generate a Cypher statement")
+    safe = GuardedLLM(FakeGraphragLLM(), validate_cypher).invoke("Generate a Cypher statement").content
+    assert safe.endswith("LIMIT 50")
+
+
+def test_clause_splitter_keeps_clause_ids_and_spans_for_graphrag():
+    body = (
+        "<!-- page: 1 -->\n## 12.1 Termination\nEither party may end.\n<!-- page: 2 -->\n## 12.2 Exception\nSee D-88."
+    )
+    chunks = list(ClauseTextSplitter("doc").iter_chunks(body))
+    assert [c.uid for c in chunks] == ["doc#12.1", "doc#12.2"]
+    assert chunks[1].metadata["page"] == 2 and chunks[1].metadata["clause_no"] == "12.2"
+    assert body[chunks[0].metadata["char_start"] :].startswith("## 12.1")

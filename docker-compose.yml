@@ -3,6 +3,7 @@ services:
     image: neo4j:5.26-community
     environment:
       NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-tprm-dev-password}
+      NEO4J_PLUGINS: '["apoc"]'  # bundled with the image; used by neo4j-graphrag's KG writer
     ports: ["7474:7474", "7687:7687"]
     volumes: [neo4j-data:/data]
     healthcheck:

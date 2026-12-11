@@ -49,14 +49,16 @@ def resolve(review_id: str, body: ReviewDecision, user: User = Depends(require("
 def status(_: User = Depends(current_user)) -> dict:
     settings = get_settings()
     return {
-        "llm_model": settings.llm_model,
-        "embedding_model": settings.embedding_model,
+        "llm_model": f"Azure OpenAI · {settings.azure_openai_chat_deployment or 'not configured'}",
+        "embedding_model": settings.azure_openai_embedding_deployment or "not configured",
         "as_of": settings.today(),
         "graph": graph_read(
-            "MATCH (n) WITH labels(n)[0] AS label, count(*) AS count RETURN label, count ORDER BY label"
+            "MATCH (n) WITH [l IN labels(n) WHERE NOT l STARTS WITH '__'][0] AS label, count(*) AS count "
+            "RETURN label, count ORDER BY label"
         ),
         "documents": graph_read(
-            "MATCH (d:Document) OPTIONAL MATCH (d)-[:HAS_CHUNK]->(c) RETURN d.doc_id AS doc_id, d.title AS title, "
+            "MATCH (d:Document) OPTIONAL MATCH (c:Chunk)-[:FROM_DOCUMENT]->(d) "
+            "RETURN d.doc_id AS doc_id, d.title AS title, "
             "d.kind AS kind, d.access_level AS access_level, count(c) AS chunks, "
             "toString(d.ingested_at) AS ingested_at "
             "ORDER BY d.doc_id"

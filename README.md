@@ -11,6 +11,16 @@ the user's role**.
   - who may see it;
   - which past decisions set a precedent.
 
+It is built on standard frameworks, with Azure OpenAI serving every model call:
+
+| Concern | Framework |
+|---|---|
+| Document KG: chunking, embeddings, entity and relation extraction, entity resolution | [neo4j-graphrag](https://github.com/neo4j/neo4j-graphrag-python) `SimpleKGPipeline` |
+| Hybrid and vector retrieval; Text2Cypher | neo4j-graphrag `HybridCypherRetriever`, `VectorCypherRetriever` and `Text2CypherRetriever` |
+| Temporal memory for emails and tickets: episodes, bitemporal facts, invalidation | [Graphiti](https://github.com/getzep/graphiti) |
+| Agent orchestration and streaming | LangGraph and LangChain (`AzureChatOpenAI`) |
+| API and UI | FastAPI; Next.js with Neo4j NVL |
+
 ## Architecture
 
 ```
@@ -21,21 +31,35 @@ the user's role**.
  Postgres spend (POs)        (GLEIF, registry│   LEI → name+country →    Address, Contract, Sanctioned…
  CSV: GLEIF L1/L2, officers,  sanctions)     │   fuzzy → review queue   Context graph
    sanctions, questionnaires                 │                           RiskFact (bitemporal, invalidation),
- Markdown: contracts,        documents.py  ──┤  clause = chunk,          Episode, Decision, PolicyClause
-   policy, legal memo                        │  page + char span         Chunk (+Clause/PolicyClause labels)
- JSON: emails, tickets,      context.py    ──┘  facts, episodes,         vector + full-text indexes
-   decisions                                    decision traces
+ Markdown: contracts,        documents.py  ──┤  neo4j-graphrag           RiskFact (questionnaires), Decision
+   policy, legal memo                        │  SimpleKGPipeline:        Document ◀─ Chunk (+Clause/PolicyClause)
+                                             │  clause splitter, embed,  Party/Signatory/Regulation ─RESOLVES_TO─▶
+                                             │  LLM extraction, ER       Supplier
+ JSON: emails, tickets,      context.py    ──┘  Graphiti add_episode     Episodic:Episode ─▶ Entity ─[RELATES_TO
+   decisions                  (+ memory.py)     (per access-level group) valid_at/invalid_at]─▶ Entity
 
  Agent (LangGraph)                                                     API (FastAPI) → Web (Next.js + NVL)
  route ──▶ retrieve ──▶ answer ──▶ check_citations ──▶ propose_decision
  (LLM)    (Cypher/SQL   (LLM,       (regenerate once,  (memo → DRAFT Decision,
            templates,    cites       then drop          human approves)
-           permission-   [E#] only)  unsupported)
+           graphrag      [E#] only)  unsupported)
+           retrievers,
+           Graphiti
+           search; all
+           permission-
            filtered)
 ```
 
-Every fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_to`, `recorded_at`, `source`,
-`extraction_method`, `confidence` and `access_level`.
+Every curated fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_to`, `recorded_at`, `source`,
+`extraction_method`, `confidence` and `access_level`. Graphiti facts carry `valid_at`, `invalid_at`, `expired_at` and
+`created_at`, and live in a group per access level.
+
+**What stays deterministic, and why:**
+- Ownership, sanctions, as-of checks and decision traces (Q1, Q2, Q4, Q6, Q9) use fixed Cypher templates. These are
+  high-stakes answers, so they must be exact and auditable.
+- Questionnaire answers are the system of record for control status. They stay as curated `RiskFact`s.
+- LLM-extracted entities use their own labels (`Party`, `Entity`, ...). They are linked to curated nodes with
+  `RESOLVES_TO`, never merged into them.
 
 ## Repository layout
 
@@ -46,11 +70,13 @@ Every fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_to`, `re
 │   ├── sql/  csv/  documents/  events/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py  config.py  db.py  llm.py  security.py  schema.cypher
-│   │   ├── ingestion/        structured, documents, context (temporal CG), resolution (ER)
-│   │   ├── agent/            graph.py (LangGraph), tools.py (retrievers), prompts.py
+│   │   ├── main.py  config.py  db.py  security.py  schema.cypher
+│   │   ├── llm.py            Azure OpenAI clients for LangChain, neo4j-graphrag and Graphiti
+│   │   ├── memory.py         Graphiti: episodes, temporal fact search, access-level groups
+│   │   ├── ingestion/        structured, documents (graphrag KG builder), context, resolution (ER)
+│   │   ├── agent/            graph.py (LangGraph), tools.py, retrievers.py (graphrag), prompts.py
 │   │   └── routes/           auth, ask, graph, decisions, admin
-│   ├── tests/                unit (no services) + integration (live DBs, fake LLM)
+│   ├── tests/                unit + integration (live DBs); fakes.py = offline model clients
 │   └── eval/                 golden_qa.jsonl + run_eval.py (metrics + CI gate)
 └── web/                      Next.js app: app/ (pages), components/, lib/ (api client, design tokens)
 ```
@@ -60,12 +86,12 @@ Every fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_to`, `re
 Requirements: Docker, Python 3.15, Node 22.
 
 ```bash
-cp .env.example .env              # then set LLM_MODEL and the provider's API key (see below)
+cp .env.example .env              # then fill in the AZURE_OPENAI_* values (see below)
 docker compose up -d neo4j postgres
 
 cd backend
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,anthropic]"  # or ".[dev,openai]", matching LLM_MODEL
+pip install -e ".[dev]"
 python -m app.ingestion            # loads all sources; safe to re-run
 uvicorn app.main:app --reload      # http://localhost:8000/docs
 
@@ -75,23 +101,26 @@ npm install && npm run dev         # http://localhost:3000
 
 Or run everything with `docker compose up --build`, then run `docker compose exec api python -m app.ingestion`.
 
-### LLM configuration (required)
+### Azure OpenAI configuration (required)
 
-`LLM_MODEL` takes any LangChain `provider:model` string. Set the provider's API key as an environment variable:
+| Variable | Value |
+|---|---|
+| `AZURE_OPENAI_ENDPOINT` | `https://<resource>.openai.azure.com/` |
+| `AZURE_OPENAI_API_KEY` | the resource key |
+| `AZURE_OPENAI_API_VERSION` | `2024-10-21` (GA; supports structured outputs) |
+| `AZURE_OPENAI_CHAT_DEPLOYMENT` | a chat deployment that supports structured outputs, e.g. gpt-4o or gpt-4.1 |
+| `AZURE_OPENAI_SMALL_DEPLOYMENT` | optional: a cheaper deployment for Graphiti's simple prompts and reranking |
+| `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` | an embeddings deployment, e.g. text-embedding-3-small |
+| `EMBEDDING_DIM` | must match the embeddings deployment (1536 for -3-small, 3072 for -3-large) |
 
-| Provider | `LLM_MODEL` | Key variable | Extra |
-|---|---|---|---|
-| Anthropic | `anthropic:<model-id>` | `ANTHROPIC_API_KEY` | `.[anthropic]` |
-| OpenAI | `openai:<model-id>` | `OPENAI_API_KEY` | `.[openai]` |
-| Azure OpenAI | `azure_openai:<deployment>` | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` | `.[openai]` |
+The API and the ingestion both refuse to start until these are set. All models are created in `app/llm.py`.
 
-The model must support structured output, which the router and the episode fact extraction rely on.
+Ingestion records which models built the derived graph. If you change a deployment, the next `python -m app.ingestion`
+rebuilds the document KG and re-sends the episodes to Graphiti. If you change `EMBEDDING_DIM`, drop the
+`chunk_embedding` and `decision_embedding` indexes first, or start from an empty database.
 
-Embeddings default to `hashing`, a deterministic offline embedder, so ingestion needs no key. Set `EMBEDDING_MODEL`
-(for example `openai:text-embedding-3-small`) and the matching `EMBEDDING_DIM`, then re-run ingestion.
-
-The API refuses to start without `LLM_MODEL`. Ingestion runs without it, but then it only links emails and tickets
-to suppliers and skips extracting facts from them.
+Neo4j needs the APOC core plugin, which neo4j-graphrag's KG writer uses. It ships with the Neo4j image and
+`docker-compose.yml` enables it (`NEO4J_PLUGINS=["apoc"]`).
 
 ## Demo script
 
@@ -124,7 +153,7 @@ The two personas are switched from the header:
 | `POST /auth/login`, `GET /auth/me`, `GET /auth/users` | Demo JWT login (swap in OIDC in `security.py`) |
 | `POST /ask`, `POST /ask/stream` | Answer with evidence. The stream sends server-sent events: `step`, `token`, `result` |
 | `GET /graph/neighbourhood/{supplier_id}?as_of=` | NVL subgraph, with edges filtered to their validity window |
-| `GET /graph/lineage?ref=` | Provenance of a chunk, fact, episode or decision, with an access check |
+| `GET /graph/lineage?ref=` | Provenance of a chunk, fact, Graphiti fact, episode or decision, with an access check |
 | `GET /graph/suppliers` | Supplier list |
 | `GET /decisions`, `POST /decisions`, `POST /decisions/{id}/approve` and `/reject` | Decision traces and approval by a person |
 | `POST /admin/ingest`, `GET` and `POST /admin/review-queue`, `GET /admin/status` | Operations |
@@ -134,16 +163,22 @@ The two personas are switched from the header:
 - **Permissions are enforced in the queries, never by the LLM.**
   - Every tool receives the user's allowed access levels.
   - Rows the user may not see come back with their text redacted and are only counted (`withheld`).
+  - Graphiti episodes are written to one group per access level (`tprm_public` ... `tprm_restricted`), and every
+    Graphiti search is limited to the groups the user is cleared for.
+  - Entities extracted from documents inherit the most restrictive access level of the text they came from.
   - Lineage returns 403 for restricted items.
 - **High-stakes questions use fixed Cypher templates:** ownership, sanctions and decision traces.
 - **LLM-written Cypher and SQL is limited:**
-  - read-only sessions and transactions, a keyword validator and a row limit;
-  - it can only reach structural graph labels, so it never sees document text.
+  - Text2Cypher goes through neo4j-graphrag's `Text2CypherRetriever`. Our validator wraps its LLM, so it limits the
+    query to structural labels and adds a row limit. graphrag then refuses non-read-only plans (`EXPLAIN`) and runs
+    the query in a read transaction.
+  - Text2SQL runs one validated `SELECT` in a read-only transaction, as the read-only database user.
+  - Neither can reach document text, episode text or extracted facts.
 - **Citations:**
   - Every sentence must cite valid `[E#]` evidence ids.
   - An answer that fails the check is regenerated once, then any unsupported sentences are dropped.
-- **Email and ticket text is treated as data.** Prompts say so explicitly, and the golden set includes a
-  prompt-injection email (`INJ`).
+- **Email and ticket text is treated as data.** The answer prompt and Graphiti's extraction instructions say so
+  explicitly, and the golden set includes a prompt-injection email (`INJ`).
 - **Entity resolution never auto-merges across countries.** Matches scoring below 0.85 go to the review queue.
 
 ## Tests and evaluation
@@ -151,30 +186,27 @@ The two personas are switched from the header:
 ```bash
 cd backend
 pytest tests/test_unit.py         # pure logic, no services
-pytest -m integration             # live Neo4j + Postgres, scripted fake LLM (no key needed)
-python -m eval.run_eval           # golden set with your real LLM; exits 1 if the gate fails
+pytest -m integration             # live Neo4j + Postgres; runs the real graphrag and Graphiti pipelines
+                                  # with offline model fakes (tests/fakes.py), so no key is needed
+python -m eval.run_eval           # golden set on Azure OpenAI; exits 1 if the gate fails
 python -m eval.run_eval --ragas   # also Ragas faithfulness (pip install -e ".[eval]")
 ```
 
 The gate fails on any restricted-content leak, a citation pass rate below 98%, or retrieval accuracy below 95%.
 CI (`.github/workflows/ci.yml`) runs lint, both test suites and the web build. It also runs the evaluation once
-`LLM_MODEL` and a provider key are added as repository secrets.
+the `AZURE_OPENAI_*` values are added as repository secrets.
 
 Tracing: set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, and install `.[observability]`. Every agent run is
 then traced in Langfuse.
 
 ## What this build simplifies
 
-The original plan's architecture is kept, and three heavy dependencies are replaced with small, transparent code:
-
-- **Graphiti is replaced by Cypher in `ingestion/context.py`.** The temporal context graph keeps the same model:
-  episodes, bitemporal facts and invalidation.
-- **neo4j-graphrag is replaced by retrievers in `agent/tools.py`.** They are plain Cypher.
-- **Docling is not used.** Sources are Markdown with `<!-- page: N -->` markers. To use PDFs or DOCX, convert them
-  to that format first (Docling can export Markdown) and drop them into `data/documents/`.
-
-One more simplification: Neo4j Community has no role-based access control. Permissions are therefore enforced in
-the API and query layer. On Enterprise or Aura, add database-level privileges as a second line of defence.
+- **Docling is not used.** Sources are Markdown with `<!-- page: N -->` markers, and a custom graphrag
+  `TextSplitter` chunks them per clause. To use PDFs or DOCX, convert them to that format first (Docling can export
+  Markdown) and drop them into `data/documents/`.
+- **Neo4j Community has no role-based access control.** Permissions are therefore enforced in the API and query
+  layer, and through Graphiti groups. On Enterprise or Aura, add database-level privileges as a second line of
+  defence.
 
 ## Data and brand notes
 

@@ -6,16 +6,17 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
+from app import llm, memory
 from app.config import get_settings
 from app.db import close, get_driver, get_engine
-from app.llm import get_chat_model
 from app.routes import admin, ask, auth, decisions, graph
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    get_chat_model()  # fail fast with a clear message when LLM_MODEL is not configured
+    llm.check_configured()  # fail fast with a clear message when Azure OpenAI is not configured
     yield
+    memory.reset()
     close()
 
 

@@ -11,7 +11,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module", autouse=True)
-def ingested():
+def ingested(fake_models):
     try:
         get_driver().verify_connectivity()
     except Exception:
@@ -134,9 +134,15 @@ def test_review_queue_accept_links_supplier(client):
     assert resolved.status_code in (200, 404)  # 404 when an earlier run already resolved it
 
 
-def test_text_to_sql_open_question(client):
+def test_text_to_sql_data_question(client):
     result = ask(client, "How many suppliers are in the vendor master?")
     assert '"suppliers": 8' in evidence_text(result)
+
+
+def test_text_to_cypher_registry_question(client):
+    result = ask(client, "Which companies in the ownership graph are registered in the UAE?")
+    assert "Text2Cypher" in json.dumps(result["evidence"])
+    assert "SUNRISE HOLDINGS FZE" in evidence_text(result)
 
 
 def test_citation_checker_regenerates_once(client, fake_llm):
@@ -162,3 +168,50 @@ def test_stream_emits_steps_tokens_and_result(client):
 
 def test_requires_auth(client):
     assert client.post("/ask", json={"question": "anything at all"}).status_code == 401
+
+
+def test_graphiti_facts_are_resolved_and_partitioned_by_access_level(fake_models):
+    """A Graphiti fact from a RESTRICTED episode reaches the partner but never the analyst."""
+    from datetime import date
+
+    from app import llm, memory
+    from app.agent.tools import ToolContext, memory_facts
+    from app.config import get_settings
+    from app.db import graph_write
+    from app.ingestion.resolution import resolve_extracted_entities
+    from app.security import DEMO_USERS
+    from tests.fakes import HashingEmbedderClient, PassthroughReranker, ScriptedGraphitiLLM, graphiti_clients
+
+    dim = get_settings().embedding_dim
+    scripted = ScriptedGraphitiLLM(
+        trigger="TEST-GRAPHITI",
+        source="Sunrise Chem Pvt Ltd",
+        target="OFAC",
+        fact="Sunrise Chem's parent faces a pending OFAC designation review (TEST-GRAPHITI).",
+        valid_at="2026-11-30T00:00:00Z",
+    )
+    llm.use(graphiti=llm.GraphitiClients(scripted, HashingEmbedderClient(dim), PassthroughReranker()))
+    memory.reset()
+    try:
+        memory.add_episode(
+            "TEST-GRAPHITI",
+            "Legal note TEST-GRAPHITI: Sunrise Chem and OFAC.",
+            "test note",
+            date(2026, 11, 30),
+            "RESTRICTED",
+        )
+        assert resolve_extracted_entities("Entity") >= 1
+        today = get_settings().today()
+        analyst = ToolContext(DEMO_USERS["priya.analyst"].allowed_levels, today)
+        partner = ToolContext(DEMO_USERS["arjun.partner"].allowed_levels, today)
+        query = "OFAC designation"
+        assert not [e for e in memory_facts(analyst, "S-0412", query).evidence if "TEST-GRAPHITI" in e.statement]
+        facts = [e for e in memory_facts(partner, "S-0412", query).evidence if "TEST-GRAPHITI" in e.statement]
+        assert facts and facts[0].access_level == "RESTRICTED" and facts[0].valid_from == date(2026, 11, 30)
+    finally:
+        graph_write(
+            "MATCH (ep:Episodic {name: 'TEST-GRAPHITI'}) OPTIONAL MATCH (ep)-[:MENTIONS]->(e:Entity) "
+            "DETACH DELETE ep, e"
+        )
+        llm.use(graphiti=graphiti_clients(dim))
+        memory.reset()

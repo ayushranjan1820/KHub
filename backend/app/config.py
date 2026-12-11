@@ -21,10 +21,15 @@ class Settings(BaseSettings):
 
     data_dir: Path = ROOT_DIR / "data"
 
-    # Any LangChain "provider:model" string, e.g. "anthropic:<model-id>" or "openai:<model-id>".
-    llm_model: str = ""
-    embedding_model: str = "hashing"
-    embedding_dim: int = 384
+    # Azure OpenAI serves every model: the LangGraph agent, neo4j-graphrag (KG extraction, retrieval,
+    # Text2Cypher) and Graphiti (temporal memory). Deployment names are the names chosen in Azure AI Foundry.
+    azure_openai_endpoint: str = ""
+    azure_openai_api_key: str = ""
+    azure_openai_api_version: str = "2024-10-21"
+    azure_openai_chat_deployment: str = ""
+    azure_openai_small_deployment: str = ""  # optional cheaper model for Graphiti's simple prompts
+    azure_openai_embedding_deployment: str = ""
+    embedding_dim: int = 1536
 
     jwt_secret: str = "change-me-in-any-shared-environment"
     jwt_ttl_minutes: int = 480
@@ -37,6 +42,15 @@ class Settings(BaseSettings):
 
     # Entity resolution: matches below this score go to the human review queue.
     er_auto_link_threshold: float = 0.85
+
+    def missing_azure_settings(self) -> list[str]:
+        required = {
+            "AZURE_OPENAI_ENDPOINT": self.azure_openai_endpoint,
+            "AZURE_OPENAI_API_KEY": self.azure_openai_api_key,
+            "AZURE_OPENAI_CHAT_DEPLOYMENT": self.azure_openai_chat_deployment,
+            "AZURE_OPENAI_EMBEDDING_DEPLOYMENT": self.azure_openai_embedding_deployment,
+        }
+        return [name for name, value in required.items() if not value]
 
     def today(self) -> date:
         return self.demo_today or date.today()

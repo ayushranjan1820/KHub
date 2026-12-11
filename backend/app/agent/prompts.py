@@ -12,14 +12,15 @@ Pick every intent the question needs:
 - risk_changes: what changed in a supplier's risk profile since a date or the last review
 - expiring_contracts_tickets: contracts expiring soon combined with open tickets
 - renewal_memo: draft a renewal risk memo for a supplier
-- open_question: anything answerable from the structured data that the intents above do not cover
+- registry_question: other questions about ownership, directors, addresses, sanctions or contracts as entities
+  (answered with a graph query)
+- data_question: other questions about counts, spend, purchase orders, contract values or review dates
+  (answered with a SQL query)
 - document_search: anything else, answered from documents
 Copy supplier names exactly as written. Today is {today}."""
 
-TEXT_TO_QUERY = """Write one read-only query answering the question.
-Use Cypher (database "graph") for ownership/registry questions over this graph schema:
-{graph_schema}
-or SQL (database "erp" or "spend", PostgreSQL) over these tables:
+TEXT_TO_SQL = """Write one read-only PostgreSQL SELECT answering the question, and say which database it runs on
+("erp" or "spend"). Tables:
 {sql_schema}
 Return only the query, no explanation. Today is {today}."""
 

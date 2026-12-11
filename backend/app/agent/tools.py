@@ -2,8 +2,9 @@
 
 Access control happens inside the queries: rows the user may not see come back with their text
 redacted (`visible = false`) and are only counted as `withheld`. High-stakes questions (ownership,
-sanctions, decision traces) use fixed Cypher templates; LLM-written Cypher/SQL is validated and run
-read-only, and is never allowed to touch document text.
+sanctions, decision traces) use fixed Cypher templates. Semantic and hybrid search use neo4j-graphrag
+retrievers (app.agent.retrievers); temporal facts from emails and tickets come from Graphiti (app.memory).
+LLM-written Cypher/SQL is validated and run read-only, and is never allowed to touch document text.
 """
 
 import json
@@ -14,13 +15,14 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app import memory
+from app.agent import retrievers
 from app.db import graph_read, sql_read
-from app.llm import get_embedder
 
 
 class Evidence(BaseModel):
     id: str = ""  # E1, E2 ... assigned by the agent
-    kind: str  # GRAPH | SQL | CLAUSE | POLICY | DOCUMENT | FACT | EPISODE | DECISION
+    kind: str  # GRAPH | SQL | CLAUSE | POLICY | DOCUMENT | FACT | EPISODE | MEMORY | DECISION
     statement: str
     source: str
     ref: str | None = None  # chunk_id / fact_id / decision_id / episode_id, for lineage
@@ -214,8 +216,8 @@ def sanctions_at_signing(ctx: ToolContext, sid: str, contract_hint: str | None =
             )
         )
     episodes = episodes_for(ctx, sid, since=signed - timedelta(days=90), pattern="(?i)sanction|designat|ofac")
-    evidence += episodes.evidence
-    return ToolResult(evidence, episodes.withheld)
+    facts = memory_facts(ctx, sid, "sanctions designation OFAC ownership", since=signed - timedelta(days=90))
+    return ToolResult(evidence + episodes.evidence + facts.evidence, episodes.withheld)
 
 
 # ---------------------------------------------------------------- episodes (temporal search)
@@ -251,6 +253,41 @@ def episodes_for(ctx: ToolContext, sid: str, since: date, pattern: str | None = 
         if r["visible"]
     ]
     return ToolResult(evidence, sum(not r["visible"] for r in rows))
+
+
+MEMORY_ENTITIES_QUERY = """
+MATCH (e:Entity)-[:RESOLVES_TO]->(:Supplier {supplier_id: $sid}) RETURN collect(e.uuid) AS uuids
+"""
+
+
+def memory_facts(
+    ctx: ToolContext, sid: str, query: str, since: date | None = None, until: date | None = None
+) -> ToolResult:
+    """Facts Graphiti extracted from emails and tickets about the supplier, valid within [since, until]."""
+    uuids = graph_read(MEMORY_ENTITIES_QUERY, sid=sid)[0]["uuids"]
+    facts = memory.search_facts(query, ctx.allowed_levels, uuids, valid_since=since, valid_until=until or ctx.today)
+    sources = {
+        r["uuid"]: r["id"]
+        for r in graph_read(
+            "MATCH (e:Episode) WHERE e.uuid IN $uuids RETURN e.uuid AS uuid, e.episode_id AS id",
+            uuids=[u for f in facts for u in f.episodes],
+        )
+    }
+    evidence = [
+        Evidence(
+            kind="MEMORY",
+            supplier_id=sid,
+            ref=f.uuid,
+            access_level=f.group_id.removeprefix("tprm_").upper(),
+            valid_from=f.valid_at,
+            valid_to=f.invalid_at,
+            source="Graphiti fact from " + ", ".join(sources.get(u, "episode") for u in f.episodes),
+            statement=f"{f.fact} (valid from {f.valid_at or 'unknown'}"
+            + (f" until {f.invalid_at})" if f.invalid_at else ", still valid)"),
+        )
+        for f in facts
+    ]
+    return ToolResult(evidence)
 
 
 # ---------------------------------------------------------------- Q3 top spend + sub-processing clauses
@@ -424,21 +461,7 @@ def clause_policy_compare(
     return ToolResult(evidence + related.evidence, withheld + related.withheld)
 
 
-RELATED_DOCS_QUERY = """
-CALL db.index.vector.queryNodes('chunk_embedding', 50, $vector) YIELD node AS ch, score
-MATCH (d:Document)-[:HAS_CHUNK]->(ch)-[:MENTIONS]->(:Supplier {supplier_id: $sid})
-WHERE NOT d.kind IN ['CONTRACT', 'POLICY']
-WITH d, ch, score, d.access_level IN $allowed AS visible
-RETURN d.doc_id AS doc_id, d.access_level AS access_level, visible, ch.chunk_id AS chunk_id, ch.page AS page,
-       CASE WHEN visible THEN d.title END AS title, CASE WHEN visible THEN ch.text END AS text, score
-ORDER BY score DESC LIMIT 6
-"""
-
-
-def related_documents(ctx: ToolContext, sid: str, question: str) -> ToolResult:
-    rows = graph_read(
-        RELATED_DOCS_QUERY, sid=sid, vector=get_embedder().embed_query(question), allowed=ctx.allowed_levels
-    )
+def _chunk_evidence(rows: list[dict[str, Any]], sid: str | None = None) -> ToolResult:
     evidence = [
         Evidence(
             kind="DOCUMENT",
@@ -453,6 +476,10 @@ def related_documents(ctx: ToolContext, sid: str, question: str) -> ToolResult:
         if r["visible"]
     ]
     return ToolResult(evidence, len({r["doc_id"] for r in rows if not r["visible"]}))
+
+
+def related_documents(ctx: ToolContext, sid: str, question: str) -> ToolResult:
+    return _chunk_evidence(retrievers.related_chunks(question, ctx.allowed_levels, sid), sid)
 
 
 # ---------------------------------------------------------------- Q6 decision trace
@@ -528,19 +555,6 @@ RETURN s.name AS supplier, f.fact_id AS fact_id, f.key AS key, f.statement AS st
        f.valid_from AS valid_from, f.access_level AS access_level
 """
 
-PRECEDENT_QUERY = """
-CALL db.index.vector.queryNodes('decision_embedding', 20, $vector) YIELD node AS dec, score
-MATCH (dec)-[:ABOUT]->(s:Supplier)
-WHERE dec.type = 'EXCEPTION' AND dec.status <> 'DRAFT' AND dec.risk_category IN $categories
-  AND dec.access_level IN $allowed AND s.supplier_id <> $sid
-OPTIONAL MATCH (dec)-[:DECIDED_BY]->(p:Person)
-OPTIONAL MATCH (dec)-[:EXCEPTION_TO]->(pc:PolicyClause)
-RETURN dec.decision_id AS decision_id, dec.outcome AS outcome, dec.decided_at AS decided_at,
-       dec.rationale AS rationale, dec.access_level AS access_level, s.name AS supplier, p.name AS decided_by,
-       pc.clause_no AS policy_no, score
-ORDER BY score DESC LIMIT 5
-"""
-
 
 def precedent_search(ctx: ToolContext, sid: str) -> ToolResult:
     failures = graph_read(OPEN_FAILURES_QUERY, sid=sid, allowed=ctx.allowed_levels)
@@ -570,13 +584,7 @@ def precedent_search(ctx: ToolContext, sid: str) -> ToolResult:
         )
     categories = sorted({CATEGORY_BY_CONTROL.get(f["key"].split("-")[0], "GENERAL") for f in failures})
     situation = "Exception for failed control: " + " ".join(f["statement"] for f in failures)
-    for d in graph_read(
-        PRECEDENT_QUERY,
-        vector=get_embedder().embed_query(situation),
-        categories=categories,
-        allowed=ctx.allowed_levels,
-        sid=sid,
-    ):
+    for d in retrievers.similar_decisions(situation, ctx.allowed_levels, sid, categories):
         evidence.append(
             Evidence(
                 kind="DECISION",
@@ -660,7 +668,8 @@ def risk_changes(ctx: ToolContext, sid: str, since: date | None = None) -> ToolR
                 )
             )
     episodes = episodes_for(ctx, sid, since=since + timedelta(days=1))
-    return ToolResult(evidence + episodes.evidence, episodes.withheld)
+    facts = memory_facts(ctx, sid, "risk incident control failure sanctions ownership change", since=since)
+    return ToolResult(evidence + episodes.evidence + facts.evidence, episodes.withheld)
 
 
 # ---------------------------------------------------------------- Q9 expiring contracts + open tickets
@@ -725,32 +734,8 @@ def expiring_contract_tickets(ctx: ToolContext, days: int = 90) -> ToolResult:
 # ---------------------------------------------------------------- open questions: search, Text2Cypher, Text2SQL
 
 
-SEARCH_QUERY = """
-CALL db.index.vector.queryNodes('chunk_embedding', 40, $vector) YIELD node AS ch, score
-MATCH (d:Document)-[:HAS_CHUNK]->(ch)
-WHERE $sids = [] OR exists { (ch)-[:MENTIONS]->(s:Supplier) WHERE s.supplier_id IN $sids }
-WITH d, ch, score, d.access_level IN $allowed AS visible
-RETURN d.doc_id AS doc_id, d.access_level AS access_level, visible, ch.chunk_id AS chunk_id, ch.page AS page,
-       CASE WHEN visible THEN d.title END AS title, CASE WHEN visible THEN ch.text END AS text, score
-ORDER BY score DESC LIMIT 6
-"""
-
-
 def document_search(ctx: ToolContext, question: str, sids: list[str]) -> ToolResult:
-    rows = graph_read(SEARCH_QUERY, vector=get_embedder().embed_query(question), sids=sids, allowed=ctx.allowed_levels)
-    evidence = [
-        Evidence(
-            kind="DOCUMENT",
-            ref=r["chunk_id"],
-            access_level=r["access_level"],
-            confidence=round(r["score"], 3),
-            source=f"{r['title']}, page {r['page']}",
-            statement=f"{r['title']} (page {r['page']}): {r['text']}",
-        )
-        for r in rows
-        if r["visible"]
-    ]
-    return ToolResult(evidence, len({r["doc_id"] for r in rows if not r["visible"]}))
+    return _chunk_evidence(retrievers.search_chunks(question, ctx.allowed_levels, sids))
 
 
 GRAPH_SCHEMA_FOR_LLM = """
@@ -771,8 +756,8 @@ Database spend: purchase_orders(po_id, supplier_id, po_date, fiscal_year e.g. 'F
 """
 
 _CYPHER_FORBIDDEN = re.compile(
-    r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD|FOREACH|CALL|Chunk|Document|Episode|RiskFact|Decision|"
-    r"text|body|rationale)\b",
+    r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD|FOREACH|CALL|Chunk|Document|Episode|Episodic|Entity|"
+    r"RELATES_TO|Party|Signatory|Regulation|RiskFact|Decision|text|body|content|fact|rationale|summary)\b",
     re.IGNORECASE,
 )
 _SQL_FORBIDDEN = re.compile(
@@ -797,7 +782,7 @@ def validate_sql(query: str) -> str:
 
 
 class GeneratedQuery(BaseModel):
-    database: str = Field(description="For SQL: 'erp' or 'spend'. For Cypher: 'graph'.")
+    database: str = Field(description="'erp' or 'spend'")
     query: str
 
 
@@ -808,9 +793,10 @@ def _rows_as_evidence(rows: list[dict[str, Any]], source: str, kind: str) -> lis
     ]
 
 
-def run_cypher(query: str) -> list[Evidence]:
-    q = validate_cypher(query)
-    return _rows_as_evidence(graph_read(q), f"Text2Cypher: {q}", "GRAPH")
+def run_cypher(question: str) -> list[Evidence]:
+    """neo4j-graphrag Text2Cypher over the structural KG, guarded by validate_cypher."""
+    query, rows = retrievers.text_to_cypher(question, GRAPH_SCHEMA_FOR_LLM, validate_cypher)
+    return _rows_as_evidence(rows, f"Text2Cypher: {query}", "GRAPH")
 
 
 def run_sql(database: str, query: str) -> list[Evidence]:

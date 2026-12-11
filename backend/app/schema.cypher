@@ -1,5 +1,7 @@
 // Ontology DDL: uniqueness constraints, lookup indexes, vector + full-text indexes.
 // Applied idempotently by `python -m app.ingestion`. $embedding_dim is substituted at load time.
+// Graphiti creates its own schema for Episodic / Entity nodes (memory.build_indices). Episodic nodes that
+// come from our sources also carry the :Episode label and an episode_id.
 
 // ---- Knowledge graph ("what is true")
 CREATE CONSTRAINT supplier_id IF NOT EXISTS FOR (n:Supplier) REQUIRE n.supplier_id IS UNIQUE;
@@ -14,6 +16,7 @@ CREATE CONSTRAINT chunk_id IF NOT EXISTS FOR (n:Chunk) REQUIRE n.chunk_id IS UNI
 // ---- Context graph ("when, from where, who decided")
 CREATE CONSTRAINT risk_fact_id IF NOT EXISTS FOR (n:RiskFact) REQUIRE n.fact_id IS UNIQUE;
 CREATE CONSTRAINT episode_id IF NOT EXISTS FOR (n:Episode) REQUIRE n.episode_id IS UNIQUE;
+CREATE INDEX party_name IF NOT EXISTS FOR (n:Party) ON (n.name);
 CREATE CONSTRAINT decision_id IF NOT EXISTS FOR (n:Decision) REQUIRE n.decision_id IS UNIQUE;
 CREATE CONSTRAINT review_id IF NOT EXISTS FOR (n:ReviewItem) REQUIRE n.review_id IS UNIQUE;
 

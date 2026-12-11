@@ -1,10 +1,10 @@
 FROM python:3.15-slim
 
 WORKDIR /app
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 GRAPHITI_TELEMETRY_ENABLED=false
 
-# Install dependencies first for layer caching; provider extras are chosen at build time.
-ARG EXTRAS="anthropic,openai,observability"
+# Optional extras are chosen at build time.
+ARG EXTRAS="observability"
 COPY pyproject.toml ./
 COPY app ./app
 RUN pip install --no-cache-dir ".[${EXTRAS}]"

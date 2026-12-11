@@ -10,7 +10,16 @@ from app.security import ROLE_CLEARANCE, User, current_user
 
 router = APIRouter(prefix="/graph", tags=["graph"])
 
-HIDDEN_PROPS = {"embedding", "rationale_embedding", "text", "body", "alias_text"}
+HIDDEN_PROPS = {
+    "embedding",
+    "rationale_embedding",
+    "text",
+    "body",
+    "content",
+    "alias_text",
+    "entity_edges",
+    "fingerprint",
+}
 LAYER = {"Decision": "decision", "Episode": "context", "RiskFact": "context", "SanctionedEntity": "sanctioned"}
 
 NEIGHBOURHOOD_QUERY = """
@@ -108,11 +117,14 @@ LINEAGE_QUERIES = [
     (
         "chunk",
         """
-        MATCH (d:Document)-[:HAS_CHUNK]->(n:Chunk {chunk_id: $ref})
+        MATCH (n:Chunk {chunk_id: $ref})-[:FROM_DOCUMENT]->(d:Document)
+        OPTIONAL MATCH (e)-[:FROM_CHUNK]->(n)
+        WITH n, d, collect(DISTINCT [l IN labels(e) WHERE NOT l STARTS WITH '__'][0] + ': ' + e.name) AS entities
         RETURN n.access_level AS access_level, n.text AS content,
                {document: d.title, doc_id: d.doc_id, uri: d.uri, kind: d.kind, page: n.page,
                 char_span: [n.char_start, n.char_end], sha256: d.sha256, ingested_at: toString(d.ingested_at),
-                extraction_method: 'MARKDOWN_CLAUSE_CHUNKING'} AS lineage""",
+                extraction_method: 'neo4j-graphrag SimpleKGPipeline (clause splitter + LLM extraction)',
+                extracted_entities: entities} AS lineage""",
     ),
     (
         "risk_fact",
@@ -129,7 +141,21 @@ LINEAGE_QUERIES = [
         MATCH (n:Episode {episode_id: $ref})
         RETURN n.access_level AS access_level, n.subject + ': ' + n.body AS content,
                {kind: n.kind, author: n.author, occurred_at: n.occurred_at, status: n.status,
-                recorded_at: toString(n.recorded_at), extraction_method: 'ALIAS_MATCH'} AS lineage""",
+                recorded_at: toString(n.recorded_at), graphiti_uuid: n.uuid, graphiti_group: n.group_id,
+                facts_extracted: size(coalesce(n.entity_edges, [])),
+                extraction_method: 'Graphiti add_episode'} AS lineage""",
+    ),
+    (
+        "graphiti_fact",
+        """
+        MATCH (a:Entity)-[r:RELATES_TO {uuid: $ref}]->(b:Entity)
+        OPTIONAL MATCH (ep:Episode) WHERE ep.uuid IN r.episodes
+        WITH a, r, b, collect(ep.episode_id) AS episodes
+        RETURN toUpper(substring(r.group_id, 5)) AS access_level, r.fact AS content,
+               {relationship: r.name, source: a.name + ' -> ' + b.name, episodes: episodes,
+                valid_at: toString(r.valid_at), invalid_at: toString(r.invalid_at),
+                expired_at: toString(r.expired_at), recorded_at: toString(r.created_at),
+                extraction_method: 'Graphiti (LLM extraction, temporal invalidation)'} AS lineage""",
     ),
     (
         "decision",
