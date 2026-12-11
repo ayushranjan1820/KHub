@@ -1,0 +1,50 @@
+services:
+  neo4j:
+    image: neo4j:5.26-community
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-tprm-dev-password}
+    ports: ["7474:7474", "7687:7687"]
+    volumes: [neo4j-data:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 5s
+      retries: 30
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports: ["5432:5432"]
+    volumes:
+      - ./data/sql:/docker-entrypoint-initdb.d:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d spend"]
+      interval: 5s
+      retries: 30
+
+  api:
+    build: ./backend
+    env_file: .env
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      ERP_DATABASE_URL: postgresql+psycopg://tprm_ro:tprm_ro@postgres:5432/erp
+      SPEND_DATABASE_URL: postgresql+psycopg://tprm_ro:tprm_ro@postgres:5432/spend
+      DATA_DIR: /data
+    volumes: [./data:/data:ro]
+    ports: ["8000:8000"]
+    depends_on:
+      neo4j: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports: ["3000:3000"]
+    depends_on: [api]
+
+volumes:
+  neo4j-data:
+  postgres-data:

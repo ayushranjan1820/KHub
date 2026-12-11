@@ -1,0 +1,9 @@
+person_id,name,company_lei,role,start_date,end_date,pep_flag
+P-01,Rajesh Khanna,335800SUNRISECHEM041,Director,2015-05-01,,false
+P-01,Rajesh Khanna,335800MEDIPACKSOL101,Director,2019-09-01,,false
+P-02,Farid Al Mansoori,984500SUNRISEHLD0001,Director,2016-04-01,,true
+P-03,Anita Desai,335800ZENITHLOGI0233,Designated Partner,2014-03-01,,false
+P-04,Vikram Rao,335800CLOUDNOVA00350,Director,2016-08-01,,false
+P-05,Sunil Patel,335800SUNRISECHEM041,Director,2011-02-01,2022-06-30,false
+P-05,Sunil Patel,335800APEXLABINS0518,Director,2022-07-15,,false
+P-06,Lakshmi Narayan,335800ORIONCLINI0777,Director,2012-06-01,,false

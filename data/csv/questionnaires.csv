@@ -1,0 +1,13 @@
+row_id,supplier_id,review_date,control_id,control_name,answer,notes
+Q-17,S-0412,2024-02-20,ISO27001-A.8,Asset management and data handling,FAIL,No DLP on shared drives; customer data copied to removable media
+Q-18,S-0412,2024-02-20,ISO27001-A.5,Access control,PASS,Quarterly access reviews evidenced
+Q-41,S-0412,2025-09-15,ISO27001-A.8,Asset management and data handling,PASS,DLP rolled out across all sites
+Q-52,S-0412,2026-10-10,ABAC-01,Anti-bribery attestation,FAIL,Attestation not provided for parent entity
+Q-53,S-0412,2026-11-20,ISO27001-A.5,Access control,FAIL,Access reviews overdue by two quarters
+Q-30,S-0777,2025-01-15,SOC2-CC6,Logical access controls,FAIL,No MFA on clinical data platform
+Q-44,S-0777,2025-11-20,SOC2-CC6,Logical access controls,PASS,MFA enforced for all users
+Q-60,S-0350,2026-11-05,ISO27001-A.8,Asset management and data handling,FAIL,Sub-processor data handling not evidenced
+Q-61,S-0350,2026-11-05,ISO27001-A.5,Access control,PASS,Access reviews evidenced
+Q-20,S-0101,2025-06-01,ISO27001-A.8,Asset management and data handling,PASS,
+Q-21,S-0233,2026-01-10,BCP-02,Business continuity plan,FAIL,No tested DR plan for cold-chain monitoring
+Q-22,S-0518,2025-08-01,ISO9001-7.1,Calibration management,PASS,

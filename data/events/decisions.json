@@ -1,0 +1,58 @@
+[
+  {
+    "decision_id": "D-88",
+    "type": "EXCEPTION",
+    "outcome": "APPROVED",
+    "supplier_id": "S-0412",
+    "decided_at": "2024-03-10",
+    "decided_by": {"person_id": "P-90", "name": "Meera Iyer", "role": "Chief Procurement Officer"},
+    "risk_category": "INFOSEC",
+    "rationale": "Onboarded Sunrise Chem despite a failed ISO 27001 A.8 data-handling control. Compensating controls: liability cap uplift to 2x annual fees, quarterly DLP attestation, remediation by Q3 2024.",
+    "policy_clause": "TPRM-4.3",
+    "policy_relation": "EXCEPTION_TO",
+    "evidence": ["Q-17", "contract_sunrise_msa#12.2"],
+    "access_level": "INTERNAL"
+  },
+  {
+    "decision_id": "D-95",
+    "type": "RENEW",
+    "outcome": "APPROVED",
+    "supplier_id": "S-0805",
+    "decided_at": "2025-04-20",
+    "decided_by": {"person_id": "P-91", "name": "Karan Bose", "role": "Head of Procurement"},
+    "risk_category": "OPERATIONAL",
+    "rationale": "Renewed Vertex facility services after a refreshed questionnaire and clean sanctions screening.",
+    "policy_clause": "TPRM-2.1",
+    "policy_relation": "APPLIED_POLICY",
+    "evidence": ["contract_vertex_sow#11"],
+    "access_level": "INTERNAL"
+  },
+  {
+    "decision_id": "D-102",
+    "type": "EXCEPTION",
+    "outcome": "APPROVED",
+    "supplier_id": "S-0777",
+    "decided_at": "2025-02-01",
+    "decided_by": {"person_id": "P-90", "name": "Meera Iyer", "role": "Chief Procurement Officer"},
+    "risk_category": "INFOSEC",
+    "rationale": "Continued Orion clinical data processing despite a failed SOC 2 CC6 logical access control. Compensating controls: MFA rollout within 60 days, monthly access log review, sub-processor consent required.",
+    "policy_clause": "TPRM-4.3",
+    "policy_relation": "EXCEPTION_TO",
+    "evidence": ["Q-30", "contract_orion_dpa#9.2"],
+    "access_level": "INTERNAL"
+  },
+  {
+    "decision_id": "D-110",
+    "type": "EXCEPTION",
+    "outcome": "REJECTED",
+    "supplier_id": "S-0233",
+    "decided_at": "2026-02-15",
+    "decided_by": {"person_id": "P-91", "name": "Karan Bose", "role": "Head of Procurement"},
+    "risk_category": "OPERATIONAL",
+    "rationale": "Rejected exception for Zenith Logistics' failed business continuity control; no tested DR plan for cold-chain monitoring and no credible compensating control offered.",
+    "policy_clause": "TPRM-4.3",
+    "policy_relation": "EXCEPTION_TO",
+    "evidence": ["Q-21"],
+    "access_level": "INTERNAL"
+  }
+]
