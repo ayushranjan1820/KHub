@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+/* Tokens mirror lib/theme.ts */
+@theme {
+  --color-accent: #fd5108;
+  --color-accent-dark: #d04a02;
+  --color-ink: #2d2d2d;
+  --color-muted: #7d7d7d;
+  --color-line: #dedede;
+  --color-surface-alt: #f5f7f8;
+  --color-risk-high: #e0301e;
+  --color-risk-med: #eb8c00;
+  --color-rose: #db536a;
+  --color-gold: #ffb600;
+  --font-serif: var(--font-heading), Georgia, serif;
+  --font-sans: var(--font-body), Arial, sans-serif;
+  --radius-btn: 2px;
+  --radius-card: 4px;
+}
+
+body {
+  @apply bg-white font-sans text-ink antialiased;
+}
+
+h1,
+h2,
+h3 {
+  @apply font-serif font-bold tracking-tight;
+}
+
+@utility btn {
+  @apply inline-flex h-11 items-center justify-center rounded-btn px-5 text-sm font-semibold transition-colors disabled:opacity-50;
+}
+
+@utility btn-primary {
+  @apply btn bg-accent text-white hover:bg-accent-dark;
+}
+
+@utility btn-secondary {
+  @apply btn border border-ink text-ink hover:bg-surface-alt;
+}
+
+@utility card {
+  @apply rounded-card border border-line bg-white transition-shadow hover:shadow-md;
+}
