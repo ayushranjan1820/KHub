@@ -64,6 +64,7 @@ Every curated fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_
 ## Repository layout
 
 ```
+├── start.sh  start.bat      one-command start: databases, ingestion, API, web
 ├── docker-compose.yml        neo4j, postgres (seeded from data/sql), api, web
 ├── .env.example              all settings; copy to .env
 ├── data/                     synthetic sources with planted facts (demo data + eval ground truth)
@@ -84,6 +85,19 @@ Every curated fact (edge or `RiskFact`) carries `fact_id`, `valid_from`, `valid_
 ## Quick start
 
 Requirements: Docker, Python 3.15, Node 22.
+
+**One command** starts everything: Neo4j and Postgres, the ingestion, the API and the web app.
+
+```bash
+./start.sh                 # macOS / Linux   (Ctrl+C stops the API and web app)
+start.bat                  # Windows         (API and web app open in their own windows)
+# add --skip-ingest to skip the (idempotent) ingestion step
+```
+
+On the first run the script creates `.env` from `.env.example` and stops so you can fill in the Azure OpenAI
+values. `docker compose stop` stops the databases.
+
+Or step by step:
 
 ```bash
 cp .env.example .env              # then fill in the AZURE_OPENAI_* values (see below)
