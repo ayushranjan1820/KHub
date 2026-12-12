@@ -1,8 +1,47 @@
 # TPRM Copilot: Third-Party Risk Copilot
 
-A procurement, risk or audit analyst asks plain-English questions about suppliers. The copilot answers from SQL
-source systems, contracts, policies, emails and tickets. Every answer is **cited, time-aware ("as of") and scoped to
-the user's role**.
+**Supplier risk answers you can defend.** Built for pharma and other regulated industries; the demo company is
+Acme Pharma India.
+
+## Product brief
+
+| | |
+|---|---|
+| **Who it is for** | Procurement analysts, third-party risk teams, internal audit |
+| **Problem** | Before onboarding or renewing a supplier, teams must answer: *Is this supplier, or anyone who owns it, sanctioned, now or when we signed? Why did we approve it, and on what evidence? What changed since the last review?* The answers are scattered across ERP and spend databases, company registries, sanctions lists, contracts, policies, emails and tickets. Gathering them by hand takes days and is hard to audit. |
+| **Goal** | Answer these questions in minutes, with every sentence cited, every fact dated ("as of"), every answer filtered to the user's clearance, and every decision recorded for audit. |
+| **What it answers** | Ownership and sanctions, including as of a past date · contract clauses versus policy · who approved what, on which evidence, and similar past cases · changes since the last review, expiring contracts with open tickets, renewal memos |
+| **Outcome** | A cited answer or memo, plus a DRAFT decision that a risk partner approves, kept as an audit trail |
+
+### How it works
+
+```
+1. SOURCES   ERP + spend databases · company registries · sanctions lists · contracts · policy · emails · tickets
+       │
+       ▼
+2. INGEST    structured loaders + entity resolution (with a human review queue)
+             neo4j-graphrag: documents → clauses, embeddings, extracted entities
+             Graphiti: emails and tickets → dated facts that expire when contradicted
+       │
+       ▼
+3. GRAPH     Neo4j  ─  Knowledge graph: who owns whom, contracts, clauses, policies
+                      Context graph:   dated facts, episodes, past decisions
+       │
+       ▼
+4. ASK       LangGraph agent on Azure OpenAI:
+             route → retrieve (permission-filtered tools) → answer → check citations
+       │
+       ▼
+5. ACT       cited answer or memo → DRAFT decision → risk partner approves → audit trail
+```
+
+- **Use it in the web app:** Ask (answer with an evidence rail), Explore (supplier graph with an "as of" slider),
+  Decisions (approve or reject), Admin (ingestion status, entity-resolution review queue).
+- **Trust it:** permissions are enforced inside the queries, never by the LLM. Uncited sentences are regenerated or
+  removed. High-stakes questions (ownership, sanctions, approvals) use fixed, auditable queries.
+- **Stack:** Neo4j, PostgreSQL, FastAPI, LangGraph, neo4j-graphrag, Graphiti, Next.js, and Azure OpenAI.
+
+## Under the hood
 
 - A **knowledge graph** in Neo4j holds who is who and who owns whom.
 - A **temporal context graph** in the same database records:
@@ -21,7 +60,7 @@ It is built on standard frameworks, with Azure OpenAI serving every model call:
 | Agent orchestration and streaming | LangGraph and LangChain (`AzureChatOpenAI`) |
 | API and UI | FastAPI; Next.js with Neo4j NVL |
 
-## Architecture
+## Architecture (detail)
 
 ```
  Sources                     Ingestion (python -m app.ingestion)        Neo4j (one database)
